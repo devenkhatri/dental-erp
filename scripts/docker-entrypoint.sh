@@ -44,6 +44,28 @@ if [ "${1:-}" = "node" ] && { [ "${2:-}" = "server.js" ] || [ "${2:-}" = "/app/s
       echo "[entrypoint] Error: DATABASE_URL must be set when RUN_MIGRATIONS or RUN_SEED is enabled." >&2
       exit 1
     fi
+    node -e '
+      try {
+        const u = new URL(process.env.DATABASE_URL);
+        const params = Object.fromEntries(
+          ["sslaccept", "sslcert", "sslmode", "ssl", "connection_limit"]
+            .filter((k) => u.searchParams.has(k))
+            .map((k) => [k, u.searchParams.get(k)])
+        );
+        console.log("[entrypoint] Database target:", JSON.stringify({
+          protocol: u.protocol,
+          host: u.host,
+          database: u.pathname.replace(/^\//, ""),
+          params,
+          hasUrlFragment: Boolean(u.hash),
+        }));
+        if (u.hash) {
+          console.error("[entrypoint] Warning: DATABASE_URL contains an unencoded # fragment, which truncates query parameters like ?sslaccept=strict. URL-encode # as %23 in your password.");
+        }
+      } catch (err) {
+        console.error("[entrypoint] Warning: DATABASE_URL could not be parsed as a URL:", err.message);
+      }
+    ' || true
   fi
 
   if is_truthy "${RUN_MIGRATIONS:-false}"; then
