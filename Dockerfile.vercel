@@ -49,7 +49,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 
-RUN apk add --no-cache openssl libcap-setcap \
+RUN apk add --no-cache openssl ca-certificates libcap-setcap \
     && setcap 'cap_net_bind_service=+ep' /usr/local/bin/node || true \
     && apk del libcap-setcap
 
