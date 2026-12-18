@@ -17,7 +17,7 @@ tele-dentistry. Self-hosted, so patient data stays on your own server.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/abinauv/dental-erp?style=flat&logo=github)](https://github.com/abinauv/dental-erp/stargazers)
 
-[Quick start](#quick-start) · [Features](#features) · [Screenshots](#screenshots) · [Self-hosting guide](SELF_HOSTING.md) · [FAQ](#faq) · [Changelog](CHANGELOG.md)
+[Quick start](#quick-start) · [Deploying on Vercel](#deploying-on-vercel) · [Features](#features) · [Screenshots](#screenshots) · [Self-hosting guide](SELF_HOSTING.md) · [FAQ](#faq) · [Changelog](CHANGELOG.md)
 
 <br />
 
@@ -170,6 +170,94 @@ npm run dev
 
 Sign in at <http://localhost:3000> as `admin@demo-dental.com` / `Admin@123`.
 **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** covers the details.
+
+## Deploying on Vercel
+
+DentalERP ships a [`Dockerfile.vercel`](Dockerfile.vercel) at the repository root so
+Vercel builds and runs it as a container on Fluid Compute. Using the `.vercel`
+suffix ensures Vercel prioritizes the container build even though Next.js is
+detected in the repository.
+
+### Prerequisites
+
+1. **Managed MySQL 8 database.** DentalERP uses MySQL via Prisma. Provision a
+   MySQL 8 instance (for example via a Vercel Marketplace integration,
+   PlanetScale, Aiven, AWS RDS, or DigitalOcean) and enable TLS by adding
+   `?sslaccept=strict&connection_limit=5` to `DATABASE_URL`.
+2. **S3-compatible object storage.** Vercel container filesystems are
+   ephemeral, so set `STORAGE_DRIVER="s3"` (AWS S3, Cloudflare R2, DigitalOcean
+   Spaces, or MinIO) rather than the default `local` driver. See
+   [docs/STORAGE.md](docs/STORAGE.md).
+
+### Automated startup, migrations, and seeding
+
+Both [`Dockerfile.vercel`](Dockerfile.vercel) and [`Dockerfile`](Dockerfile) use
+[`scripts/docker-entrypoint.sh`](scripts/docker-entrypoint.sh) as their
+container entrypoint. Before starting `node server.js`, it automates:
+
+- **Runtime defaults**: binds `HOSTNAME="0.0.0.0"` and `$PORT` (defaulting to
+  `80` in `Dockerfile.vercel`, or whatever `$PORT` Vercel injects), creates
+  `UPLOAD_DIR` when `STORAGE_DRIVER=local`, and defaults `NEXTAUTH_URL` from
+  `VERCEL_PROJECT_PRODUCTION_URL` / `VERCEL_URL` if unset on preview
+  deployments.
+- **Database migrations (`RUN_MIGRATIONS`)**: runs
+  `node node_modules/prisma/build/index.js migrate deploy` with retries
+  (`DB_MIGRATE_RETRIES`, default `3`; `DB_MIGRATE_RETRY_DELAY`, default `2`s).
+  Enabled by default (`true`) in `Dockerfile.vercel`; set `RUN_MIGRATIONS=false`
+  if you run migrations in CI before deploying.
+- **Database seeding (`RUN_SEED`)**: runs
+  `node node_modules/prisma/build/index.js db seed` (`prisma/seed.ts`) when set
+  to `true` (default `false`).
+
+> **Important:** Keep `RUN_SEED="false"` in production. Seeding creates a demo
+> clinic and default accounts (`admin@demo-dental.com` / `Admin@123`,
+> `doctor@demo-dental.com` / `Doctor@123`). For production clinics, leave
+> `RUN_SEED="false"` and create your clinic through the sign-up flow, or turn
+> `RUN_SEED` back to `"false"` immediately after an initial demo seed.
+
+Non-server commands (such as `node node_modules/prisma/build/index.js migrate deploy`
+in `docker-compose.yml`) pass directly through the entrypoint without running
+startup hooks.
+
+### Environment variables on Vercel
+
+Configure these in **Project Settings → Environment Variables** (see
+[`.env.production.example`](.env.production.example) for how to generate each
+secret):
+
+| Variable                  | Value / Notes                                                                 |
+| ------------------------- | ----------------------------------------------------------------------------- |
+| `DATABASE_URL`            | `mysql://user:pass@host:3306/dental_erp?sslaccept=strict&connection_limit=5`  |
+| `NEXTAUTH_URL`            | Public `https://` URL of your Vercel deployment (custom domain or `*.vercel.app`) |
+| `NEXTAUTH_SECRET`         | Random 32-byte base64 secret                                                  |
+| `ENCRYPTION_KEY`          | 64 hex characters (AES-256-GCM key for payment-gateway credentials)           |
+| `CRON_SECRET`             | Random hex secret protecting `/api/cron/*` endpoints                          |
+| `STORAGE_DRIVER`          | `s3` (required for persistent uploads on Vercel)                              |
+| `S3_BUCKET` / `S3_REGION` | Your S3-compatible bucket and region                                          |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | Access credentials (`S3_ENDPOINT` & `S3_FORCE_PATH_STYLE="true"` if non-AWS) |
+| `RUN_MIGRATIONS`          | `true` (default in `Dockerfile.vercel`; set `false` if migrating in CI)       |
+| `RUN_SEED`                | `false` (default; set `true` only for demo/testing environments)              |
+| `OUTBOX_INTERVAL_SECONDS` | `0` recommended (call `GET /api/cron/outbox` with `Bearer $CRON_SECRET` via Vercel Schedules) |
+
+### Deploy and verify
+
+Deploy via the Vercel Git integration (push to your connected branch) or with
+the Vercel CLI:
+
+```bash
+npm i -g vercel
+vercel deploy --prod
+```
+
+To test the Vercel container locally with Docker before deploying:
+
+```bash
+docker build -f Dockerfile.vercel -t dental-erp-vercel .
+docker run --rm -p 8080:80 --env-file .env dental-erp-vercel
+```
+
+Once running, verify `/api/health` (liveness) and `/api/ready` (database
+connectivity).
 
 ## Tech stack
 

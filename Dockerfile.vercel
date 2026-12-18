@@ -1,0 +1,103 @@
+# Vercel container Dockerfile for DentalERP.
+#
+# Placed at the repository root with the `.vercel` suffix so Vercel prioritizes
+# building this container even though Next.js is detected in the repository.
+# Listens on `$PORT` (defaulting to 80 for Vercel's container runtime) and runs
+# automated startup checks, Prisma migrations, and optional seeding via
+# `scripts/docker-entrypoint.sh`.
+
+FROM node:24-alpine AS base
+
+# Stage 1: Install dependencies
+FROM base AS deps
+RUN apk add --no-cache libc6-compat openssl
+WORKDIR /app
+# The schema and prisma.config.ts are here because postinstall runs
+# `prisma generate`.
+COPY package.json package-lock.json* prisma.config.ts ./
+COPY prisma ./prisma/
+RUN npm ci
+
+# Stage 2: Build the application
+FROM base AS builder
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+# The generated client (lib/generated, excluded from the build context).
+RUN npx prisma generate
+RUN npm run build
+
+# Stage 3: The Prisma CLI and `tsx`, for migrations and optional seeding in the
+# runtime image.
+FROM deps AS prisma-cli
+RUN mkdir -p /cli/node_modules/.bin && cd /app/node_modules && tar -cf - \
+      prisma @prisma/config @prisma/debug @prisma/dev @prisma/engines \
+      @prisma/engines-version @prisma/fetch-engine @prisma/studio-core \
+      @standard-schema/spec c12 confbox deepmerge-ts defu destr dotenv empathic \
+      esbuild @esbuild tsx \
+      exsolve fast-check get-port-please giget graceful-fs grammex graphmatch \
+      jiti ohash pathe perfect-debounce pkg-types proper-lockfile pure-rand rc9 \
+      remeda retry valibot zeptomatch \
+    | tar -xf - -C /cli/node_modules \
+    && chmod +x /cli/node_modules/tsx/dist/cli.mjs \
+    && ln -s ../tsx/dist/cli.mjs /cli/node_modules/.bin/tsx
+
+# Stage 4: Production runner for Vercel
+FROM base AS runner
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+
+RUN apk add --no-cache openssl libcap-setcap \
+    && setcap 'cap_net_bind_service=+ep' /usr/local/bin/node || true \
+    && apk del libcap-setcap
+
+RUN addgroup --system --gid 1001 nodejs
+RUN adduser --system --uid 1001 nextjs
+
+COPY --from=builder /app/public ./public
+COPY --from=builder /app/prisma ./prisma
+
+# Next.js standalone output
+COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
+COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
+
+# The Prisma CLI + `tsx`, plus `lib/` and `tsconfig.json` for `prisma db seed`.
+COPY --from=prisma-cli /cli/node_modules ./node_modules
+COPY --from=builder /app/prisma.config.ts ./
+COPY --from=builder /app/lib ./lib
+COPY --from=builder /app/tsconfig.json ./tsconfig.json
+COPY --from=builder /app/scripts/docker-entrypoint.sh ./scripts/docker-entrypoint.sh
+RUN chmod +x ./scripts/docker-entrypoint.sh
+
+ENV PATH="/app/node_modules/.bin:$PATH"
+
+# Fail the build, not a deployment, if the CLI or seed runner can't load.
+RUN node node_modules/prisma/build/index.js migrate deploy --help > /dev/null \
+    && node node_modules/prisma/build/index.js db seed --help > /dev/null \
+    && tsx --version > /dev/null
+
+# Ephemeral fallback directory when STORAGE_DRIVER=local; use STORAGE_DRIVER=s3
+# in Vercel production so uploads persist across deployments and replicas.
+RUN mkdir -p uploads && chown nextjs:nodejs uploads
+
+USER nextjs
+
+# Vercel routes container HTTP traffic to port 80 by default unless PORT is
+# overridden in project environment variables.
+EXPOSE 80
+ENV PORT=80
+ENV HOSTNAME="0.0.0.0"
+
+# Automate migrations on startup by default on Vercel (no separate compose
+# migrate service). Keep RUN_SEED=false in production unless explicitly seeding
+# a demo database.
+ENV RUN_MIGRATIONS=true
+ENV RUN_SEED=false
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||80)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+ENTRYPOINT ["/app/scripts/docker-entrypoint.sh"]
+CMD ["node", "server.js"]

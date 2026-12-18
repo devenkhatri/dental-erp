@@ -19,6 +19,7 @@ coverage
 !README.md
 !LICENSE
 Dockerfile
+Dockerfile.vercel
 .dockerignore
 # Deployment configuration describes how to run the image; it has no business
 # inside it. Shipping the compose files would also put an example domain and a
